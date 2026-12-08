@@ -152,6 +152,27 @@ func TestAPIErrorEnvelope(t *testing.T) {
 	}
 }
 
+func TestListTasksIncludingDeleted(t *testing.T) {
+	var query string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		query = r.URL.Query().Get("include_deleted")
+		writeJSON(w, 200, map[string]any{"tasks": []map[string]any{{"id": "t1", "deleted_at": 1}}})
+	}))
+	defer srv.Close()
+
+	c := New(srv.URL, "secret")
+	tasks, err := c.ListTasksIncludingDeleted(context.Background())
+	if err != nil {
+		t.Fatalf("ListTasksIncludingDeleted: %v", err)
+	}
+	if query != "true" {
+		t.Fatalf("include_deleted = %q, want true", query)
+	}
+	if len(tasks) != 1 || !tasks[0].IsDeleted() {
+		t.Fatalf("tasks = %+v", tasks)
+	}
+}
+
 func TestRetriesServerErrors(t *testing.T) {
 	var calls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

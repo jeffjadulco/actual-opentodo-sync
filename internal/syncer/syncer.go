@@ -15,6 +15,7 @@ package syncer
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"sort"
@@ -35,6 +36,13 @@ const OriginKind = "import"
 // OriginKind it identifies tasks owned by this tool.
 const OriginProvider = "actual-schedule"
 
+// Early builds wrote a different origin pair. Tasks created by them are still
+// adopted instead of being duplicated.
+const (
+	legacyOriginKind     = "actual-schedule"
+	legacyOriginProvider = "actual"
+)
+
 // ActualBackend is the slice of Actual the sync needs.
 type ActualBackend interface {
 	Snapshot(ctx context.Context, from, to string) (actual.Snapshot, error)
@@ -44,6 +52,7 @@ type ActualBackend interface {
 // TodoBackend is the slice of OpenTodo the sync needs.
 type TodoBackend interface {
 	ListTasks(ctx context.Context) ([]opentodo.Task, error)
+	ListTasksIncludingDeleted(ctx context.Context) ([]opentodo.Task, error)
 	ListLabels(ctx context.Context) ([]opentodo.Label, error)
 	EnsureLabel(ctx context.Context, name string) (opentodo.Label, bool, error)
 	CreateTask(ctx context.Context, input map[string]any, idempotencyKey string) (opentodo.Task, error)
@@ -137,19 +146,25 @@ func (s *Syncer) Run(ctx context.Context) (Report, error) {
 		if t.IsDeleted() || t.SeriesID != nil {
 			continue
 		}
-		origin := t.OriginValue()
-		if origin == nil || !strings.EqualFold(origin.Kind, OriginKind) || origin.ID == "" {
+		scheduleID := ScheduleIDForTask(t)
+		if scheduleID == "" {
 			continue
 		}
-		if !strings.EqualFold(origin.Provider, OriginProvider) {
+		if existing, ok := managed[scheduleID]; ok {
+			// A completed duplicate cannot advance the schedule, so prefer an
+			// open one and leave the completed task alone.
+			if existing.IsCompleted() && !t.IsCompleted() {
+				report.warnf("several OpenTodo tasks point at schedule %s; using open task %s and leaving completed task %s alone", scheduleID, t.ID, existing.ID)
+				managed[scheduleID] = t
+				continue
+			}
+			report.warnf("several OpenTodo tasks point at schedule %s; using %s and leaving %s alone", scheduleID, existing.ID, t.ID)
 			continue
 		}
-		if existing, ok := managed[origin.ID]; ok {
-			report.warnf("several OpenTodo tasks point at schedule %s; using %s and leaving %s alone", origin.ID, existing.ID, t.ID)
-			continue
-		}
-		managed[origin.ID] = t
+		managed[scheduleID] = t
 	}
+
+	opts.Logger.Debug("loaded OpenTodo tasks", "total", len(tasks), "managed", len(managed))
 
 	// A record is a completed occurrence of a recurring series. Its
 	// occurrence_date is the date the user completed, which is the date the
@@ -334,16 +349,158 @@ func (s *Syncer) mirror(ctx context.Context, sch actual.Schedule, managed map[st
 			s.Opts.Logger.Info("would create task", "schedule", sch.ID, "title", title, "due", sch.NextDate, "recurrence", rule)
 			return nil
 		}
-		created, err := s.Todo.CreateTask(ctx, input, "actual-schedule-"+sch.ID)
-		if err != nil {
-			return fmt.Errorf("create task: %w", err)
-		}
-		managed[sch.ID] = &created
-		report.Created++
-		s.Opts.Logger.Info("created task", "schedule", sch.ID, "task", created.ID, "title", title, "due", sch.NextDate, "recurrence", rule)
-		return nil
+		return s.createOrRecover(ctx, sch, input, managed, title, description, rule, label, report)
+	}
+	return s.applyExisting(ctx, sch, t, title, description, rule, label, report)
+}
+
+// createOrRecover creates the task under the deterministic idempotency key. A
+// conflict means the task exists but the normal listing missed it (it is in the
+// Trash, it was written by an older build with another origin shape, or the
+// other instance created it after this run listed tasks). The old key cannot be
+// reused for changed content, so recover by adopting or restoring that task.
+func (s *Syncer) createOrRecover(ctx context.Context, sch actual.Schedule, input map[string]any, managed map[string]*opentodo.Task, title, description, rule string, label opentodo.Label, report *Report) error {
+	created, err := s.Todo.CreateTask(ctx, input, taskKey(sch.ID))
+	if err == nil {
+		return s.adoptCreated(ctx, sch, created, managed, title, description, rule, label, report)
+	}
+	if !isIdempotencyConflict(err) {
+		return fmt.Errorf("create task: %w", err)
 	}
 
+	report.warnf("schedule %s: OpenTodo reports the idempotency key is already taken; looking for the existing task", sch.ID)
+	found, listErr := s.findTaskIncludingDeleted(ctx, sch.ID)
+	if listErr != nil {
+		return fmt.Errorf("create task: %w (listing tasks including the Trash failed: %v)", err, listErr)
+	}
+	if found != nil {
+		return s.adoptFound(ctx, sch, found, managed, title, description, rule, label, report)
+	}
+
+	// The key belongs to an entity that is not visible even in the Trash: it
+	// was purged. A new key can never collide with the other instance because
+	// the recovery keys are deterministic too.
+	for n := 2; n <= maxRecoveryKeys; n++ {
+		key := recoveryKey(sch.ID, n)
+		created, createErr := s.Todo.CreateTask(ctx, input, key)
+		if createErr == nil {
+			s.Opts.Logger.Info("created task with a recovery key", "schedule", sch.ID, "key", key)
+			return s.adoptCreated(ctx, sch, created, managed, title, description, rule, label, report)
+		}
+		if !isIdempotencyConflict(createErr) {
+			return fmt.Errorf("create task with recovery key %q: %w", key, createErr)
+		}
+		found, listErr = s.findTaskIncludingDeleted(ctx, sch.ID)
+		if listErr != nil {
+			return fmt.Errorf("create task with recovery key %q: %w (listing tasks including the Trash failed: %v)", key, createErr, listErr)
+		}
+		if found != nil {
+			return s.adoptFound(ctx, sch, found, managed, title, description, rule, label, report)
+		}
+	}
+
+	return fmt.Errorf("create task: every idempotency key for schedule %s is taken but no matching task is visible, even in the Trash; purge the old task first", sch.ID)
+}
+
+// adoptCreated handles the result of a successful create. A 200 replay can
+// return a tombstone or an entity edited since its creation, so restore and
+// align it instead of assuming the input was stored verbatim.
+func (s *Syncer) adoptCreated(ctx context.Context, sch actual.Schedule, created opentodo.Task, managed map[string]*opentodo.Task, title, description, rule string, label opentodo.Label, report *Report) error {
+	if created.IsDeleted() {
+		restored, err := s.restoreTask(ctx, created.ID)
+		if err != nil {
+			return fmt.Errorf("restore trashed task %s: %w", created.ID, err)
+		}
+		created = restored
+		report.warnf("schedule %s: restored trashed task %s", sch.ID, created.ID)
+		s.Opts.Logger.Info("restored task", "schedule", sch.ID, "task", created.ID)
+	} else {
+		report.Created++
+		s.Opts.Logger.Info("created task", "schedule", sch.ID, "task", created.ID, "title", title, "due", sch.NextDate, "recurrence", rule)
+	}
+	managed[sch.ID] = &created
+	return s.applyExisting(ctx, sch, &created, title, description, rule, label, report)
+}
+
+// adoptFound restores (when needed) and adopts the task the key belongs to.
+func (s *Syncer) adoptFound(ctx context.Context, sch actual.Schedule, found *opentodo.Task, managed map[string]*opentodo.Task, title, description, rule string, label opentodo.Label, report *Report) error {
+	if found.IsDeleted() {
+		restored, err := s.restoreTask(ctx, found.ID)
+		if err != nil {
+			return fmt.Errorf("restore trashed task %s: %w", found.ID, err)
+		}
+		found = &restored
+		report.warnf("schedule %s: restored trashed task %s", sch.ID, found.ID)
+	} else {
+		report.warnf("schedule %s: adopted existing task %s", sch.ID, found.ID)
+	}
+	managed[sch.ID] = found
+	return s.applyExisting(ctx, sch, found, title, description, rule, label, report)
+}
+
+func (s *Syncer) restoreTask(ctx context.Context, id string) (opentodo.Task, error) {
+	return s.Todo.UpdateTask(ctx, id, map[string]any{"deleted_at": nil})
+}
+
+func (s *Syncer) findTaskIncludingDeleted(ctx context.Context, scheduleID string) (*opentodo.Task, error) {
+	all, err := s.Todo.ListTasksIncludingDeleted(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return pickTaskForSchedule(all, scheduleID), nil
+}
+
+// pickTaskForSchedule prefers an open task over a completed one and a completed
+// one over a tombstone, so recovery restores only when nothing is live.
+func pickTaskForSchedule(tasks []opentodo.Task, scheduleID string) *opentodo.Task {
+	var open, completed, deleted *opentodo.Task
+	for i := range tasks {
+		t := &tasks[i]
+		if ScheduleIDForTask(t) != scheduleID {
+			continue
+		}
+		switch {
+		case t.IsDeleted():
+			if deleted == nil {
+				deleted = t
+			}
+		case t.IsCompleted():
+			if completed == nil {
+				completed = t
+			}
+		default:
+			if open == nil {
+				open = t
+			}
+		}
+	}
+	switch {
+	case open != nil:
+		return open
+	case completed != nil:
+		return completed
+	default:
+		return deleted
+	}
+}
+
+func isIdempotencyConflict(err error) bool {
+	var apiErr *opentodo.APIError
+	return errors.As(err, &apiErr) && apiErr.Code == "idempotency_conflict"
+}
+
+// maxRecoveryKeys bounds the deterministic fallback keys -recovery-2 .. -4.
+const maxRecoveryKeys = 4
+
+func taskKey(scheduleID string) string {
+	return "actual-schedule-" + scheduleID
+}
+
+func recoveryKey(scheduleID string, n int) string {
+	return fmt.Sprintf("%s-recovery-%d", taskKey(scheduleID), n)
+}
+
+func (s *Syncer) applyExisting(ctx context.Context, sch actual.Schedule, t *opentodo.Task, title, description, rule string, label opentodo.Label, report *Report) error {
 	fields := map[string]any{}
 	if t.Title != title {
 		fields["title"] = title
@@ -361,7 +518,11 @@ func (s *Syncer) mirror(ctx context.Context, sch actual.Schedule, managed map[st
 	if !hasLabel(t.Labels, label.ID) {
 		fields["labels"] = append(append([]string{}, t.Labels...), label.ID)
 	}
-	if origin := t.OriginValue(); origin == nil || origin.ID != sch.ID || !strings.EqualFold(origin.Kind, OriginKind) {
+	// Compare identity fields only: two machines may legitimately record a
+	// different Actual URL or title in origin, and rewriting it every run would
+	// make them fight over the field. Legacy origins are upgraded here.
+	if origin := t.OriginValue(); origin == nil || origin.ID != sch.ID ||
+		!strings.EqualFold(origin.Kind, OriginKind) || !strings.EqualFold(origin.Provider, OriginProvider) {
 		fields["origin"] = s.origin(sch, title)
 	}
 	if len(fields) == 0 {
@@ -382,6 +543,32 @@ func (s *Syncer) mirror(ctx context.Context, sch actual.Schedule, managed map[st
 	report.Updated++
 	s.Opts.Logger.Info("updated task", "schedule", sch.ID, "task", t.ID, "fields", keys(fields))
 	return nil
+}
+
+// ScheduleIDForTask returns the Actual schedule id a task is linked to, or ""
+// when the task is not managed by this sync. It accepts the current origin
+// pair, the pair written by early builds, and the deterministic
+// "Schedule ID: <id>" description line every version wrote, so a task from an
+// older build or an unknown origin format is adopted instead of duplicated.
+func ScheduleIDForTask(t *opentodo.Task) string {
+	if origin := t.OriginValue(); origin != nil && origin.ID != "" {
+		if strings.EqualFold(origin.Kind, OriginKind) && strings.EqualFold(origin.Provider, OriginProvider) {
+			return origin.ID
+		}
+		if strings.EqualFold(origin.Kind, legacyOriginKind) &&
+			(origin.Provider == "" || strings.EqualFold(origin.Provider, legacyOriginProvider)) {
+			return origin.ID
+		}
+	}
+	for _, line := range strings.Split(t.Description, "\n") {
+		line = strings.TrimSpace(line)
+		if id, ok := strings.CutPrefix(line, "Schedule ID: "); ok {
+			if id = strings.TrimSpace(id); id != "" {
+				return id
+			}
+		}
+	}
+	return ""
 }
 
 // pushCompleted posts the transactions for occurrences the user completed in

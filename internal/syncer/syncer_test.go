@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -12,32 +14,58 @@ import (
 )
 
 // fakeTodo is an in-memory OpenTodo that mimics the REST shapes closely
-// enough to exercise the sync (JSON round-trips included).
+// enough to exercise the sync (JSON round-trips included). It is safe for the
+// two-instance concurrency test.
 type fakeTodo struct {
-	tasks       []opentodo.Task
-	labels      []opentodo.Label
-	creates     int
-	updates     int
-	createCalls int
-	updateCalls int
-	nextID      int
-	keyToID     map[string]string
-	patchLog    []map[string]any
+	mu           sync.Mutex
+	tasks        []opentodo.Task
+	labels       []opentodo.Label
+	creates      int
+	updates      int
+	createCalls  int
+	updateCalls  int
+	nextID       int
+	keyToID      map[string]string
+	keyToContent map[string]string
+	poisoned     map[string]bool
+	patchLog     []map[string]any
 }
 
 func newFakeTodo() *fakeTodo {
-	return &fakeTodo{keyToID: map[string]string{}}
+	return &fakeTodo{
+		keyToID:      map[string]string{},
+		keyToContent: map[string]string{},
+		poisoned:     map[string]bool{},
+	}
 }
 
 func (f *fakeTodo) ListTasks(context.Context) ([]opentodo.Task, error) {
-	return f.tasks, nil
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []opentodo.Task
+	for _, t := range f.tasks {
+		if !t.IsDeleted() {
+			out = append(out, t)
+		}
+	}
+	return out, nil
+}
+
+func (f *fakeTodo) ListTasksIncludingDeleted(context.Context) ([]opentodo.Task, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]opentodo.Task(nil), f.tasks...), nil
 }
 
 func (f *fakeTodo) ListLabels(context.Context) ([]opentodo.Label, error) {
-	return f.labels, nil
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]opentodo.Label(nil), f.labels...), nil
 }
 
 func (f *fakeTodo) EnsureLabel(_ context.Context, name string) (opentodo.Label, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	for _, l := range f.labels {
 		if l.Name == name {
 			return l, false, nil
@@ -49,19 +77,27 @@ func (f *fakeTodo) EnsureLabel(_ context.Context, name string) (opentodo.Label, 
 }
 
 func (f *fakeTodo) CreateTask(_ context.Context, input map[string]any, key string) (opentodo.Task, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.createCalls++
+	if f.poisoned[key] {
+		return opentodo.Task{}, apiConflict()
+	}
+	raw, err := json.Marshal(input)
+	if err != nil {
+		return opentodo.Task{}, err
+	}
 	if key != "" {
 		if id, ok := f.keyToID[key]; ok {
+			if f.keyToContent[key] != string(raw) {
+				return opentodo.Task{}, apiConflict()
+			}
 			for _, t := range f.tasks {
 				if t.ID == id {
 					return t, nil
 				}
 			}
 		}
-	}
-	raw, err := json.Marshal(input)
-	if err != nil {
-		return opentodo.Task{}, err
 	}
 	var task opentodo.Task
 	if err := json.Unmarshal(raw, &task); err != nil {
@@ -73,11 +109,22 @@ func (f *fakeTodo) CreateTask(_ context.Context, input map[string]any, key strin
 	f.creates++
 	if key != "" {
 		f.keyToID[key] = task.ID
+		f.keyToContent[key] = string(raw)
 	}
 	return task, nil
 }
 
+func apiConflict() *opentodo.APIError {
+	return &opentodo.APIError{
+		Status:  409,
+		Code:    "idempotency_conflict",
+		Message: "this Idempotency-Key was already used for a create with different content",
+	}
+}
+
 func (f *fakeTodo) UpdateTask(_ context.Context, id string, fields map[string]any) (opentodo.Task, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.updateCalls++
 	f.patchLog = append(f.patchLog, fields)
 	idx := -1
@@ -141,6 +188,8 @@ func (f *fakeTodo) UpdateTask(_ context.Context, id string, fields map[string]an
 }
 
 func (f *fakeTodo) find(id string) *opentodo.Task {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	for i := range f.tasks {
 		if f.tasks[i].ID == id {
 			return &f.tasks[i]
@@ -452,6 +501,296 @@ func TestPostsForCompletedOneOffTask(t *testing.T) {
 	}
 	if len(h.actual.posts) != 1 || h.actual.posts[0].ID != "sched-o" {
 		t.Fatalf("posts = %+v", h.actual.posts)
+	}
+}
+
+func TestRecoversTrashedTaskOnIdempotencyConflict(t *testing.T) {
+	active := dailySchedule("sched-a", "2026-12-01")
+	h := newHarness(t, []actual.Schedule{active})
+	h.run(t)
+
+	task := h.todo.find("task-1")
+	deletedAt := int64(1_765_000_000_000)
+	task.DeletedAt = &deletedAt
+	// Change the schedule so the new create input differs from the stored one:
+	// OpenTodo answers 409 because the key was already used for other content.
+	h.actual.schedules[0].Name = "Schedule sched-a renamed"
+
+	report := h.run(t)
+	if len(h.todo.tasks) != 1 {
+		t.Fatalf("tasks = %d, want the trashed task restored without a duplicate", len(h.todo.tasks))
+	}
+	restored := h.todo.find("task-1")
+	if restored == nil || restored.IsDeleted() {
+		t.Fatalf("task was not restored: %+v", restored)
+	}
+	if report.Created != 0 {
+		t.Fatalf("created = %d, want 0", report.Created)
+	}
+	if len(report.Warnings) == 0 {
+		t.Fatal("expected a recovery warning")
+	}
+}
+
+func TestRestoresTrashedTaskOnTombstoneReplay(t *testing.T) {
+	active := dailySchedule("sched-a", "2026-12-01")
+	h := newHarness(t, []actual.Schedule{active})
+	h.run(t)
+
+	task := h.todo.find("task-1")
+	deletedAt := int64(1_765_000_000_000)
+	task.DeletedAt = &deletedAt
+
+	// The content is unchanged, so the keyed create replays the stored tombstone
+	// instead of answering 409. It must still be restored, not duplicated.
+	report := h.run(t)
+	if len(h.todo.tasks) != 1 {
+		t.Fatalf("tasks = %d, want 1", len(h.todo.tasks))
+	}
+	restored := h.todo.find("task-1")
+	if restored == nil || restored.IsDeleted() {
+		t.Fatalf("task was not restored: %+v", restored)
+	}
+	if report.Created != 0 {
+		t.Fatalf("created = %d, want 0", report.Created)
+	}
+	found := false
+	for _, w := range report.Warnings {
+		if strings.Contains(w, "restored trashed task") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("warnings = %v, want a restore warning", report.Warnings)
+	}
+}
+
+func TestCreatesRecoveryKeyWhenPrimaryKeyIsPurged(t *testing.T) {
+	active := dailySchedule("sched-a", "2026-12-01")
+	h := newHarness(t, []actual.Schedule{active})
+	h.todo.poisoned[taskKey("sched-a")] = true
+
+	report := h.run(t)
+	if report.Created != 1 {
+		t.Fatalf("created = %d, want 1", report.Created)
+	}
+	if len(h.todo.tasks) != 1 {
+		t.Fatalf("tasks = %d, want 1", len(h.todo.tasks))
+	}
+	if h.todo.createCalls != 2 {
+		t.Fatalf("create calls = %d, want 2 (primary conflict, then recovery key)", h.todo.createCalls)
+	}
+	if _, ok := h.todo.keyToID[recoveryKey("sched-a", 2)]; !ok {
+		t.Fatalf("recovery key %q was not used; keys = %v", recoveryKey("sched-a", 2), h.todo.keyToID)
+	}
+
+	// The recovery key is deterministic, and the next run finds the task.
+	before := h.todo.createCalls
+	second := h.run(t)
+	if h.todo.createCalls != before {
+		t.Fatalf("second run made %d more create calls", h.todo.createCalls-before)
+	}
+	if second.Created != 0 {
+		t.Fatalf("second run created %d, want 0", second.Created)
+	}
+}
+
+func TestAdoptsLegacyOriginTask(t *testing.T) {
+	active := dailySchedule("sched-a", "2026-12-01")
+	h := newHarness(t, []actual.Schedule{active})
+	h.todo.labels = []opentodo.Label{{ID: "label-1", Name: "payments"}}
+	raw, err := json.Marshal(opentodo.Origin{
+		ID: "sched-a", Kind: "actual-schedule", Provider: "actual", Title: "Schedule sched-a",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.todo.tasks = []opentodo.Task{{
+		ID:     "legacy",
+		Title:  "Schedule sched-a",
+		Due:    &opentodo.Due{Date: "2026-12-01"},
+		Labels: []string{"label-1"},
+		Origin: raw,
+	}}
+
+	report := h.run(t)
+	if h.todo.createCalls != 0 {
+		t.Fatalf("create calls = %d, want 0 (the legacy task should be adopted)", h.todo.createCalls)
+	}
+	legacy := h.todo.find("legacy")
+	if legacy == nil {
+		t.Fatal("legacy task disappeared")
+	}
+	if o := legacy.OriginValue(); o == nil || o.Kind != OriginKind || o.Provider != OriginProvider {
+		t.Fatalf("origin = %+v, want the current pair", o)
+	}
+	if report.Updated == 0 {
+		t.Fatal("expected the adopted task to be updated")
+	}
+}
+
+func TestAdoptsTaskByDescriptionMarker(t *testing.T) {
+	active := dailySchedule("sched-a", "2026-12-01")
+	h := newHarness(t, []actual.Schedule{active})
+	h.todo.labels = []opentodo.Label{{ID: "label-1", Name: "payments"}}
+	h.todo.tasks = []opentodo.Task{{
+		ID:          "from-notes",
+		Title:       "Schedule sched-a",
+		Description: "Scheduled payment synced from Actual Budget.\nSchedule ID: sched-a\n",
+		Due:         &opentodo.Due{Date: "2026-12-01"},
+		Labels:      []string{"label-1"},
+	}}
+
+	report := h.run(t)
+	if h.todo.createCalls != 0 {
+		t.Fatalf("create calls = %d, want 0 (description marker should adopt)", h.todo.createCalls)
+	}
+	if len(h.todo.tasks) != 1 {
+		t.Fatalf("tasks = %d, want 1", len(h.todo.tasks))
+	}
+	task := h.todo.find("from-notes")
+	if o := task.OriginValue(); o == nil || o.ID != "sched-a" || o.Provider != OriginProvider {
+		t.Fatalf("origin = %+v, want the current pair", o)
+	}
+	if report.Updated == 0 {
+		t.Fatal("expected the adopted task to be updated")
+	}
+}
+
+func TestPrefersOpenDuplicateOverCompleted(t *testing.T) {
+	active := dailySchedule("sched-a", "2026-12-01")
+	h := newHarness(t, []actual.Schedule{active})
+	h.run(t)
+
+	open := *h.todo.find("task-1")
+	completedAt := int64(1_765_000_000_000)
+	done := open
+	done.ID = "task-done"
+	done.CompletedAt = &completedAt
+	// Put the completed duplicate first: the sync must still manage the open one.
+	h.todo.tasks = []opentodo.Task{done, open}
+	h.actual.schedules[0].NextDate = "2026-12-05"
+
+	report := h.run(t)
+	if len(h.todo.tasks) != 2 {
+		t.Fatalf("tasks = %d, want the two pre-existing duplicates and no new one", len(h.todo.tasks))
+	}
+	found := false
+	for _, w := range report.Warnings {
+		if strings.Contains(w, "using open task task-1") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("warnings = %v, want the open task preferred", report.Warnings)
+	}
+	if due := h.todo.find("task-1").DueDate(); due != "2026-12-05" {
+		t.Fatalf("open task due = %q, want 2026-12-05", due)
+	}
+	if due := h.todo.find("task-done").DueDate(); due != "2026-12-01" {
+		t.Fatalf("completed duplicate was modified: due = %q", due)
+	}
+}
+
+// raceTodo simulates the other instance winning the create between this run's
+// task list and its create: it inserts a live task with the same origin and
+// answers 409, as OpenTodo does for a key reused with different content.
+type raceTodo struct {
+	*fakeTodo
+	scheduleID string
+	fired      bool
+}
+
+func (r *raceTodo) CreateTask(ctx context.Context, input map[string]any, key string) (opentodo.Task, error) {
+	if !r.fired && key == taskKey(r.scheduleID) {
+		r.fired = true
+		raw, err := json.Marshal(input)
+		if err != nil {
+			return opentodo.Task{}, err
+		}
+		var task opentodo.Task
+		if err := json.Unmarshal(raw, &task); err != nil {
+			return opentodo.Task{}, err
+		}
+		// The other instance wrote a different origin URL, which is enough to
+		// make the create content differ.
+		task.ID = "task-other"
+		if o := task.OriginValue(); o != nil {
+			o.URL = "http://other-instance:5006"
+			encoded, err := json.Marshal(o)
+			if err != nil {
+				return opentodo.Task{}, err
+			}
+			task.Origin = encoded
+		}
+		otherContent, err := json.Marshal(task)
+		if err != nil {
+			return opentodo.Task{}, err
+		}
+		r.fakeTodo.mu.Lock()
+		r.fakeTodo.createCalls++
+		r.fakeTodo.tasks = append(r.fakeTodo.tasks, task)
+		r.fakeTodo.keyToID[key] = task.ID
+		r.fakeTodo.keyToContent[key] = string(otherContent)
+		r.fakeTodo.mu.Unlock()
+		return opentodo.Task{}, apiConflict()
+	}
+	return r.fakeTodo.CreateTask(ctx, input, key)
+}
+
+func TestAdoptsTaskCreatedByConcurrentRun(t *testing.T) {
+	active := dailySchedule("sched-a", "2026-12-01")
+	h := newHarness(t, []actual.Schedule{active})
+	h.sync.Todo = &raceTodo{fakeTodo: h.todo, scheduleID: "sched-a"}
+
+	report := h.run(t)
+	if len(h.todo.tasks) != 1 {
+		t.Fatalf("tasks = %d, want the concurrent task adopted without a duplicate", len(h.todo.tasks))
+	}
+	if report.Created != 0 {
+		t.Fatalf("created = %d, want 0 (the task already existed)", report.Created)
+	}
+	if h.todo.createCalls != 1 {
+		t.Fatalf("create calls = %d, want 1 (the conflict is recovered by adoption)", h.todo.createCalls)
+	}
+	if len(report.Warnings) == 0 {
+		t.Fatal("expected an adoption warning")
+	}
+}
+
+func TestTwoInstancesConvergeToOneTask(t *testing.T) {
+	active := dailySchedule("sched-a", "2026-12-01")
+	h := newHarness(t, []actual.Schedule{active})
+
+	optsA := h.sync.Opts
+	optsA.ActualURL = "http://instance-a:5006"
+	optsB := h.sync.Opts
+	optsB.ActualURL = "http://instance-b:5006"
+
+	reports := make([]Report, 2)
+	errs := make([]error, 2)
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		reports[0], errs[0] = (&Syncer{Actual: h.actual, Todo: h.todo, Opts: optsA}).Run(context.Background())
+	}()
+	go func() {
+		defer wg.Done()
+		reports[1], errs[1] = (&Syncer{Actual: h.actual, Todo: h.todo, Opts: optsB}).Run(context.Background())
+	}()
+	wg.Wait()
+
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("instance %d: Run() error: %v", i, err)
+		}
+		if reports[i].Failed() {
+			t.Fatalf("instance %d: errors: %v", i, reports[i].Errors)
+		}
+	}
+	if len(h.todo.tasks) != 1 {
+		t.Fatalf("tasks = %d, want exactly one after two concurrent runs", len(h.todo.tasks))
 	}
 }
 

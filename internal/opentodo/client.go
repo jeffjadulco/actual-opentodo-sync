@@ -157,10 +157,24 @@ func (c *Client) Me(ctx context.Context) (Me, error) {
 
 // ListTasks returns all tasks visible to the token, completed ones included.
 func (c *Client) ListTasks(ctx context.Context) ([]Task, error) {
+	return c.listTasks(ctx, false)
+}
+
+// ListTasksIncludingDeleted also returns tasks in the Trash. A keyed create can
+// conflict with a task the plain list does not show, so recovery needs this.
+func (c *Client) ListTasksIncludingDeleted(ctx context.Context) ([]Task, error) {
+	return c.listTasks(ctx, true)
+}
+
+func (c *Client) listTasks(ctx context.Context, includeDeleted bool) ([]Task, error) {
 	var resp struct {
 		Tasks []Task `json:"tasks"`
 	}
-	if err := c.do(ctx, http.MethodGet, "/api/v1/tasks", nil, &resp, nil); err != nil {
+	path := "/api/v1/tasks"
+	if includeDeleted {
+		path += "?include_deleted=true"
+	}
+	if err := c.do(ctx, http.MethodGet, path, nil, &resp, nil); err != nil {
 		return nil, err
 	}
 	return resp.Tasks, nil
