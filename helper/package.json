@@ -1,0 +1,13 @@
+{
+  "name": "actual-opentodo-sync-helper",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Thin @actual-app/api bridge used by the actual-opentodo-sync Go CLI",
+  "dependencies": {
+    "@actual-app/api": "^26.12.0"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}
