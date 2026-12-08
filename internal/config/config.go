@@ -30,6 +30,9 @@ type Config struct {
 	// Behaviour
 	PaymentLabel string
 	LookbackDays int
+	// SyncInterval makes the process loop instead of exiting after one run.
+	// Zero means "run once".
+	SyncInterval time.Duration
 
 	// Helper process
 	NodePath      string
@@ -75,6 +78,13 @@ func Load(envFile string, requireAll bool) (*Config, error) {
 	cfg.LookbackDays = intVarDefault("ACTUAL_LOOKBACK_DAYS", 180)
 	if cfg.LookbackDays < 1 {
 		cfg.LookbackDays = 180
+	}
+	if raw := stringVar("SYNC_INTERVAL"); raw != "" {
+		interval, err := time.ParseDuration(raw)
+		if err != nil {
+			return nil, fmt.Errorf("SYNC_INTERVAL %q is not a duration (use 15m, 1h or 90s)", raw)
+		}
+		cfg.SyncInterval = interval
 	}
 	cfg.HelperTimeout = time.Duration(intVarDefault("ACTUAL_HELPER_TIMEOUT_SECONDS", 180)) * time.Second
 

@@ -100,39 +100,86 @@ actual-opentodo-sync check [flags]    validate config, credentials, versions
 actual-opentodo-sync version          print the version
 ```
 
-| Flag              | Meaning                                             |
-| ----------------- | --------------------------------------------------- |
-| `--env-file PATH` | load a specific .env (default: `./.env` if present) |
-| `--dry-run`       | print what would change; write nothing anywhere     |
-| `--pull`          | only Actual → OpenTodo; never post transactions     |
-| `--push`          | only OpenTodo → Actual; never create or edit tasks  |
-| `--verbose`       | debug logging on stderr                             |
+| Flag              | Meaning                                                            |
+| ----------------- | ------------------------------------------------------------------ |
+| `--env-file PATH` | load a specific .env (default: `./.env` if present)                |
+| `--dry-run`       | print what would change; write nothing anywhere                    |
+| `--pull`          | only Actual → OpenTodo; never post transactions                    |
+| `--push`          | only OpenTodo → Actual; never create or edit tasks                 |
+| `--interval D`    | keep running and sync every `D` (`15m`, `1h`); unset means one run |
+| `--verbose`       | debug logging on stderr                                            |
 
-Exit status is non-zero when any schedule failed, so cron/systemd notice.
+In one-shot mode the exit status is non-zero when any schedule failed, so
+cron/systemd notice. In continuous mode the process stays up, logs failed runs
+and retries at the next interval.
 
 ## Configuration
 
 Everything is read from the environment, with an optional `.env` file that
 never overrides real environment variables.
 
-| Variable                        | Required | Default                         | Meaning                           |
-| ------------------------------- | -------- | ------------------------------- | --------------------------------- |
-| `ACTUAL_SERVER_URL`             | yes      |                                 | Actual server base URL            |
-| `ACTUAL_SYNC_ID`                | yes      |                                 | budget Sync ID                    |
-| `ACTUAL_API_KEY`                | one of   |                                 | budget-scoped API key             |
-| `ACTUAL_PASSWORD`               | one of   |                                 | server password                   |
-| `ACTUAL_BUDGET_PASSWORD`        | no       |                                 | end-to-end encryption password    |
-| `ACTUAL_DATA_DIR`               | no       | temp dir                        | local budget cache                |
-| `OPENTODO_URL`                  | yes      |                                 | OpenTodo base URL                 |
-| `OPENTODO_TOKEN`                | yes      |                                 | API token (full scope for writes) |
-| `OPENTODO_PROJECT_ID`           | no       |                                 | project for newly created tasks   |
-| `PAYMENT_LABEL`                 | no       | `@payments`                     | label owned by this tool          |
-| `ACTUAL_LOOKBACK_DAYS`          | no       | `180`                           | transaction search window         |
-| `ACTUAL_HELPER_TIMEOUT_SECONDS` | no       | `180`                           | per-call Actual timeout           |
-| `NODE_PATH`                     | no       | `node`                          | Node executable                   |
-| `ACTUAL_HELPER_PATH`            | no       | next to binary, then `./helper` | helper script                     |
+| Variable                        | Required | Default                         | Meaning                              |
+| ------------------------------- | -------- | ------------------------------- | ------------------------------------ |
+| `ACTUAL_SERVER_URL`             | yes      |                                 | Actual server base URL               |
+| `ACTUAL_SYNC_ID`                | yes      |                                 | budget Sync ID                       |
+| `ACTUAL_API_KEY`                | one of   |                                 | budget-scoped API key                |
+| `ACTUAL_PASSWORD`               | one of   |                                 | server password                      |
+| `ACTUAL_BUDGET_PASSWORD`        | no       |                                 | end-to-end encryption password       |
+| `ACTUAL_DATA_DIR`               | no       | temp dir                        | local budget cache                   |
+| `OPENTODO_URL`                  | yes      |                                 | OpenTodo base URL                    |
+| `OPENTODO_TOKEN`                | yes      |                                 | API token (full scope for writes)    |
+| `OPENTODO_PROJECT_ID`           | no       |                                 | project for newly created tasks      |
+| `PAYMENT_LABEL`                 | no       | `payments`                      | label owned by this tool             |
+| `SYNC_INTERVAL`                 | no       | unset (one run)                 | same as `--interval`, for containers |
+| `ACTUAL_LOOKBACK_DAYS`          | no       | `180`                           | transaction search window            |
+| `ACTUAL_HELPER_TIMEOUT_SECONDS` | no       | `180`                           | per-call Actual timeout              |
+| `NODE_PATH`                     | no       | `node`                          | Node executable                      |
+| `ACTUAL_HELPER_PATH`            | no       | next to binary, then `./helper` | helper script                        |
 
-## Run it on a schedule
+## Run continuously
+
+Add `--interval` (or `SYNC_INTERVAL`) and the process stays in the foreground,
+syncing immediately and then every interval until it gets SIGINT/SIGTERM:
+
+```sh
+./bin/actual-opentodo-sync sync --interval 15m
+```
+
+Every iteration opens a fresh connection to Actual, so changes made in the
+Actual or OpenTodo UI are picked up at the next tick. A failed run is logged and
+retried after the interval instead of ending the process.
+
+Docker is the easiest way to keep it running: `--restart unless-stopped` brings
+the container back after a reboot or crash, and a volume keeps the downloaded
+budget between runs.
+
+```sh
+docker build -t actual-opentodo-sync .
+docker run -d --name actual-opentodo-sync \
+  --restart unless-stopped \
+  --env-file .env \
+  -e SYNC_INTERVAL=15m \
+  -e ACTUAL_DATA_DIR=/var/lib/actual-opentodo-sync/actual \
+  -v actual-cache:/var/lib/actual-opentodo-sync/actual \
+  actual-opentodo-sync sync
+docker logs -f actual-opentodo-sync
+```
+
+Or use the included `docker-compose.yml`, which sets the restart policy,
+interval and cache volume for you (`SYNC_INTERVAL` in `.env` overrides its
+default of `15m`):
+
+```sh
+docker compose up -d --build
+docker compose logs -f
+```
+
+The volume only caches the budget, so it is safe to delete; without it each run
+downloads the budget again.
+
+## Run it with an external scheduler
+
+If you prefer one-shot runs, cron and systemd work too:
 
 Cron:
 
@@ -165,11 +212,12 @@ intended way to pick up postings made in Actual.
 
 ## Docker
 
-The image contains the Go binary, Node and the helper's dependency:
+The image contains the static Go binary, Node 22 and the helper's installed
+dependency:
 
 ```sh
 docker build -t actual-opentodo-sync .
-docker run --rm --env-file .env actual-opentodo-sync sync
+docker run --rm --env-file .env actual-opentodo-sync sync   # one run, then exit
 ```
 
 ## How the reconciliation stays correct

@@ -214,7 +214,7 @@ func (c *Client) call(ctx context.Context, cmd string, payload map[string]any, o
 				msg = got.resp.Error.Message
 				code = got.resp.Error.Code
 			}
-			return &HelperError{Code: code, Message: msg + c.stderrSuffix()}
+			return &HelperError{Code: code, Message: msg}
 		}
 		if out != nil {
 			if err := json.Unmarshal(got.resp.Data, out); err != nil {
@@ -244,8 +244,8 @@ func (c *Client) stderrSuffix() string {
 	if tail == "" {
 		return ""
 	}
-	if len(tail) > 1500 {
-		tail = "..." + tail[len(tail)-1500:]
+	if len(tail) > 800 {
+		tail = "..." + tail[len(tail)-800:]
 	}
 	return "\nhelper stderr:\n" + tail
 }

@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestParseEnvLine(t *testing.T) {
@@ -82,6 +83,28 @@ func TestValidateReportsAllProblems(t *testing.T) {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("error %q does not mention %s", err, want)
 		}
+	}
+}
+
+func TestLoadSyncInterval(t *testing.T) {
+	t.Setenv("ACTUAL_SERVER_URL", "http://actual:5006")
+	t.Setenv("ACTUAL_SYNC_ID", "sync-id")
+	t.Setenv("ACTUAL_API_KEY", "key")
+	t.Setenv("OPENTODO_URL", "https://todo.example.com")
+	t.Setenv("OPENTODO_TOKEN", "token")
+	t.Setenv("SYNC_INTERVAL", "15m")
+
+	cfg, err := Load("", true)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.SyncInterval != 15*time.Minute {
+		t.Fatalf("SyncInterval = %s, want 15m", cfg.SyncInterval)
+	}
+
+	t.Setenv("SYNC_INTERVAL", "not-a-duration")
+	if _, err := Load("", true); err == nil || !strings.Contains(err.Error(), "SYNC_INTERVAL") {
+		t.Fatalf("Load with a bad interval = %v, want a SYNC_INTERVAL error", err)
 	}
 }
 

@@ -75,6 +75,7 @@ Sync flags:
   --dry-run         log what would change, write nothing
   --pull            only Actual -> OpenTodo (never post transactions)
   --push            only OpenTodo -> Actual (never create or edit tasks)
+  --interval D      keep running: sync now, then every D (15m, 1h, 90s)
   --verbose         debug logging
 
 Configuration (environment or .env):
@@ -87,6 +88,7 @@ Configuration (environment or .env):
   OPENTODO_TOKEN           API token (full scope for writes)
   PAYMENT_LABEL            label applied to schedule tasks (default payments)
   OPENTODO_PROJECT_ID      optional project for newly created tasks
+  SYNC_INTERVAL            same as --interval (used by docker compose)
 `)
 }
 
@@ -97,6 +99,7 @@ func runSync(args []string) error {
 	pullOnly := fs.Bool("pull", false, "only sync Actual -> OpenTodo")
 	pushOnly := fs.Bool("push", false, "only sync OpenTodo -> Actual")
 	verbose := fs.Bool("verbose", false, "debug logging")
+	interval := fs.Duration("interval", 0, "keep running and sync every DURATION (15m, 1h); 0 runs once")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -109,8 +112,27 @@ func runSync(args []string) error {
 		return err
 	}
 
+	syncInterval := cfg.SyncInterval
+	if *interval != 0 {
+		syncInterval = *interval
+	}
+	if syncInterval < 0 {
+		return errors.New("the sync interval must be positive")
+	}
+	if syncInterval > 0 && syncInterval < 5*time.Second {
+		return fmt.Errorf("sync interval %s is too short; use at least 5s", syncInterval)
+	}
+	cfg.SyncInterval = syncInterval
+
 	logger := newLogger(*verbose)
 	logger.Debug("configuration", "config", cfg.Redacted())
+
+	// The helper reads its budget cache from the environment. Config resolved a
+	// default (temp dir), so export it instead of letting Actual cache into the
+	// current working directory.
+	if err := os.Setenv("ACTUAL_DATA_DIR", cfg.ActualDataDir); err != nil {
+		return fmt.Errorf("set ACTUAL_DATA_DIR: %w", err)
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -120,26 +142,33 @@ func runSync(args []string) error {
 		return err
 	}
 
+	opts := syncer.Options{
+		Label:        cfg.PaymentLabel,
+		ProjectID:    cfg.OpenTodoProjectID,
+		ActualURL:    cfg.ActualServerURL,
+		LookbackDays: cfg.LookbackDays,
+		DryRun:       *dryRun,
+		PullOnly:     *pullOnly,
+		PushOnly:     *pushOnly,
+		Logger:       logger,
+	}
+
+	if cfg.SyncInterval == 0 {
+		return syncOnce(ctx, cfg, todo, opts, logger, *dryRun, *pullOnly, *pushOnly)
+	}
+	return syncLoop(ctx, cfg, todo, opts, logger, *dryRun, *pullOnly, *pushOnly)
+}
+
+// syncOnce starts a fresh Actual helper (so every run sees the current server
+// state) and reconciles once.
+func syncOnce(ctx context.Context, cfg *config.Config, todo *opentodo.Client, opts syncer.Options, logger *slog.Logger, dryRun, pullOnly, pushOnly bool) error {
 	helper, err := actual.Start(ctx, cfg.NodePath, cfg.HelperPath, cfg.HelperTimeout)
 	if err != nil {
 		return err
 	}
 	defer helper.Close()
 
-	s := &syncer.Syncer{
-		Actual: helper,
-		Todo:   todo,
-		Opts: syncer.Options{
-			Label:        cfg.PaymentLabel,
-			ProjectID:    cfg.OpenTodoProjectID,
-			ActualURL:    cfg.ActualServerURL,
-			LookbackDays: cfg.LookbackDays,
-			DryRun:       *dryRun,
-			PullOnly:     *pullOnly,
-			PushOnly:     *pushOnly,
-			Logger:       logger,
-		},
-	}
+	s := &syncer.Syncer{Actual: helper, Todo: todo, Opts: opts}
 
 	started := time.Now()
 	report, err := s.Run(ctx)
@@ -147,11 +176,40 @@ func runSync(args []string) error {
 		return err
 	}
 
-	printReport(report, *dryRun, *pullOnly, *pushOnly, time.Since(started))
+	printReport(report, dryRun, pullOnly, pushOnly, time.Since(started))
 	if report.Failed() {
 		return fmt.Errorf("%d error(s) during sync", len(report.Errors))
 	}
 	return nil
+}
+
+// syncLoop runs syncOnce forever, waiting interval between runs. A failed run
+// is logged and retried; the process only exits on SIGINT/SIGTERM.
+func syncLoop(ctx context.Context, cfg *config.Config, todo *opentodo.Client, opts syncer.Options, logger *slog.Logger, dryRun, pullOnly, pushOnly bool) error {
+	logger.Info("continuous sync enabled", "interval", cfg.SyncInterval.String())
+
+	for {
+		started := time.Now()
+		err := syncOnce(ctx, cfg, todo, opts, logger, dryRun, pullOnly, pushOnly)
+		if ctx.Err() != nil {
+			logger.Info("sync loop stopped")
+			return nil
+		}
+		if err != nil {
+			logger.Error("sync run failed; retrying after interval", "error", err, "interval", cfg.SyncInterval.String())
+		} else {
+			logger.Info("sync run finished", "duration", time.Since(started).Round(time.Millisecond).String())
+		}
+
+		timer := time.NewTimer(cfg.SyncInterval)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			logger.Info("sync loop stopped")
+			return nil
+		case <-timer.C:
+		}
+	}
 }
 
 func runCheck(args []string) error {

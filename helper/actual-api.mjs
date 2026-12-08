@@ -19,22 +19,25 @@
  * to stderr; stdout carries protocol data only.
  */
 
-import { createInterface } from 'node:readline';
-import { mkdirSync, readFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { createInterface } from "node:readline";
+import { mkdirSync, readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { tmpdir } from "node:os";
 
 // Keep stdout clean: anything using console.log/info/debug goes to stderr.
-for (const method of ['log', 'info', 'debug', 'warn']) {
+for (const method of ["log", "info", "debug", "warn"]) {
   console[method] = (...args) => console.error(...args);
 }
 
 const env = process.env;
-const serverURL = (env.ACTUAL_SERVER_URL || '').trim();
-const syncID = (env.ACTUAL_SYNC_ID || '').trim();
-const apiKey = (env.ACTUAL_API_KEY || '').trim();
-const password = (env.ACTUAL_PASSWORD || '').trim();
-const budgetPassword = (env.ACTUAL_BUDGET_PASSWORD || '').trim();
-const dataDir = (env.ACTUAL_DATA_DIR || '').trim();
+const serverURL = (env.ACTUAL_SERVER_URL || "").trim();
+const syncID = (env.ACTUAL_SYNC_ID || "").trim();
+const apiKey = (env.ACTUAL_API_KEY || "").trim();
+const password = (env.ACTUAL_PASSWORD || "").trim();
+const budgetPassword = (env.ACTUAL_BUDGET_PASSWORD || "").trim();
+const dataDir =
+  (env.ACTUAL_DATA_DIR || "").trim() ||
+  join(tmpdir(), "actual-opentodo-sync", "actual");
 
 let api = null;
 let internal = null;
@@ -51,12 +54,12 @@ function fail(message, code) {
 async function loadModule() {
   if (api) return;
   try {
-    api = await import('@actual-app/api');
+    api = await import("@actual-app/api");
   } catch (error) {
     throw fail(
       `Cannot load @actual-app/api (${error.message}). ` +
-        'Install the helper dependencies once: npm install --prefix <repo>/helper',
-      'helper_dependency_missing',
+        "Install the helper dependencies once: npm install --prefix <repo>/helper",
+      "helper_dependency_missing",
     );
   }
 }
@@ -68,10 +71,10 @@ async function initOnce() {
   initPromise = (async () => {
     await loadModule();
 
-    if (!serverURL) throw fail('ACTUAL_SERVER_URL is not set', 'config');
-    if (!syncID) throw fail('ACTUAL_SYNC_ID is not set', 'config');
+    if (!serverURL) throw fail("ACTUAL_SERVER_URL is not set", "config");
+    if (!syncID) throw fail("ACTUAL_SYNC_ID is not set", "config");
     if (!apiKey && !password) {
-      throw fail('Set ACTUAL_API_KEY or ACTUAL_PASSWORD', 'config');
+      throw fail("Set ACTUAL_API_KEY or ACTUAL_PASSWORD", "config");
     }
 
     if (dataDir) {
@@ -105,11 +108,28 @@ async function initOnce() {
 }
 
 function roundToCents(value) {
-  return typeof value === 'number' && Number.isFinite(value) ? Math.round(value) : value;
+  return typeof value === "number" && Number.isFinite(value)
+    ? Math.round(value)
+    : value;
+}
+
+// refresh pulls changes other clients made since the last call. The CLI starts
+// a fresh helper per run, but a long-lived helper (or a slow run) must not act
+// on a stale local copy.
+async function refresh() {
+  await api.sync();
 }
 
 async function snapshot(from, to) {
   await initOnce();
+
+  try {
+    await refresh();
+  } catch (error) {
+    console.error(
+      `warning: could not sync with Actual before reading: ${error.message}`,
+    );
+  }
 
   const [schedules, accounts, payees] = await Promise.all([
     api.getSchedules(),
@@ -117,8 +137,8 @@ async function snapshot(from, to) {
     api.getPayees(),
   ]);
 
-  const accountNames = new Map(accounts.map(a => [a.id, a.name]));
-  const payeeNames = new Map(payees.map(p => [p.id, p.name]));
+  const accountNames = new Map(accounts.map((a) => [a.id, a.name]));
+  const payeeNames = new Map(payees.map((p) => [p.id, p.name]));
 
   const accountIDs = new Set();
   for (const schedule of schedules) {
@@ -142,26 +162,30 @@ async function snapshot(from, to) {
       }
     } catch (error) {
       // A closed or removed account must not hide the other schedules.
-      console.error(`warning: cannot read transactions for account ${accountID}: ${error.message}`);
+      console.error(
+        `warning: cannot read transactions for account ${accountID}: ${error.message}`,
+      );
     }
   }
 
   return {
     server_time: new Date().toISOString(),
-    schedules: schedules.map(schedule => ({
+    schedules: schedules.map((schedule) => ({
       id: schedule.id,
-      name: schedule.name || '',
-      rule: schedule.rule || '',
-      next_date: schedule.next_date || '',
+      name: schedule.name || "",
+      rule: schedule.rule || "",
+      next_date: schedule.next_date || "",
       completed: Boolean(schedule.completed),
       posts_transaction: Boolean(schedule.posts_transaction),
       payee: schedule.payee || null,
       account: schedule.account || null,
       amount: schedule.amount ?? null,
-      amountOp: schedule.amountOp || 'is',
+      amountOp: schedule.amountOp || "is",
       date: schedule.date ?? null,
-      payee_name: schedule.payee ? payeeNames.get(schedule.payee) || '' : '',
-      account_name: schedule.account ? accountNames.get(schedule.account) || '' : '',
+      payee_name: schedule.payee ? payeeNames.get(schedule.payee) || "" : "",
+      account_name: schedule.account
+        ? accountNames.get(schedule.account) || ""
+        : "",
     })),
     transactions,
   };
@@ -170,13 +194,18 @@ async function snapshot(from, to) {
 async function post(items) {
   await initOnce();
 
-  if (!internal || typeof internal.send !== 'function') {
+  if (!internal || typeof internal.send !== "function") {
     throw fail(
-      'This @actual-app/api version does not expose the internal handler needed ' +
-        'to post a scheduled transaction. Update @actual-app/api.',
-      'helper_api_too_old',
+      "This @actual-app/api version does not expose the internal handler needed " +
+        "to post a scheduled transaction. Update @actual-app/api.",
+      "helper_api_too_old",
     );
   }
+
+  // Refresh first: if another client already posted or advanced this schedule,
+  // posting the same occurrence again would duplicate the transaction.
+  await refresh();
+  const current = new Map((await api.getSchedules()).map((s) => [s.id, s]));
 
   const posted = [];
   const postedItems = [];
@@ -184,14 +213,39 @@ async function post(items) {
 
   for (const item of items) {
     if (!item || !item.id) {
-      errors.push({ id: '', message: 'missing schedule id' });
+      errors.push({ id: "", message: "missing schedule id" });
+      continue;
+    }
+    const schedule = current.get(item.id);
+    if (!schedule) {
+      errors.push({
+        id: item.id,
+        message: "schedule no longer exists in Actual",
+      });
+      continue;
+    }
+    if (schedule.completed) {
+      errors.push({
+        id: item.id,
+        message: "schedule is already completed in Actual",
+      });
+      continue;
+    }
+    if (item.date && schedule.next_date && schedule.next_date !== item.date) {
+      errors.push({
+        id: item.id,
+        message: `not posting: the schedule already moved to ${schedule.next_date}`,
+      });
       continue;
     }
     try {
       // This is the same handler the Actual UI's "Post transaction" action
       // calls: it creates the transaction linked to the schedule and, for a
       // future occurrence, advances the schedule immediately.
-      await internal.send('schedule/post-transaction', { id: item.id, today: false });
+      await internal.send("schedule/post-transaction", {
+        id: item.id,
+        today: false,
+      });
       posted.push(item.id);
       postedItems.push({ id: item.id, date: item.date });
     } catch (error) {
@@ -201,9 +255,12 @@ async function post(items) {
 
   if (posted.length > 0) {
     try {
-      await internal.send('sync');
+      await internal.send("sync");
     } catch (error) {
-      errors.push({ id: '', message: `posted locally but sync failed: ${error?.message || error}` });
+      errors.push({
+        id: "",
+        message: `posted locally but sync failed: ${error?.message || error}`,
+      });
     }
 
     // A schedule due today or earlier is not advanced by the post itself;
@@ -213,26 +270,35 @@ async function post(items) {
     try {
       current = await api.getSchedules();
     } catch (error) {
-      errors.push({ id: '', message: `cannot re-read schedules: ${error?.message || error}` });
+      errors.push({
+        id: "",
+        message: `cannot re-read schedules: ${error?.message || error}`,
+      });
     }
-    const byId = new Map(current.map(s => [s.id, s]));
+    const byId = new Map(current.map((s) => [s.id, s]));
     let skipped = false;
     for (const item of postedItems) {
       const schedule = byId.get(item.id);
       if (!schedule || schedule.completed) continue;
       if (schedule.next_date !== item.date) continue;
       try {
-        await internal.send('schedule/skip-next-date', { id: item.id });
+        await internal.send("schedule/skip-next-date", { id: item.id });
         skipped = true;
       } catch (error) {
-        errors.push({ id: item.id, message: `posted, but the schedule did not advance: ${error?.message || error}` });
+        errors.push({
+          id: item.id,
+          message: `posted, but the schedule did not advance: ${error?.message || error}`,
+        });
       }
     }
     if (skipped) {
       try {
-        await internal.send('sync');
+        await internal.send("sync");
       } catch (error) {
-        errors.push({ id: '', message: `sync after advancing schedules failed: ${error?.message || error}` });
+        errors.push({
+          id: "",
+          message: `sync after advancing schedules failed: ${error?.message || error}`,
+        });
       }
     }
   }
@@ -241,16 +307,19 @@ async function post(items) {
   try {
     schedules = await api.getSchedules();
   } catch (error) {
-    errors.push({ id: '', message: `cannot re-read schedules: ${error?.message || error}` });
+    errors.push({
+      id: "",
+      message: `cannot re-read schedules: ${error?.message || error}`,
+    });
   }
 
   return {
     posted,
     errors,
-    schedules: schedules.map(schedule => ({
+    schedules: schedules.map((schedule) => ({
       id: schedule.id,
-      name: schedule.name || '',
-      next_date: schedule.next_date || '',
+      name: schedule.name || "",
+      next_date: schedule.next_date || "",
       completed: Boolean(schedule.completed),
       date: schedule.date ?? null,
     })),
@@ -259,29 +328,40 @@ async function post(items) {
 
 async function ping() {
   await initOnce();
-  let apiVersion = 'unknown';
+  let apiVersion = "unknown";
   try {
-    const { createRequire } = await import('node:module');
+    const { createRequire } = await import("node:module");
     const require = createRequire(import.meta.url);
-    let pkgPath = '';
+    let pkgPath = "";
     try {
-      pkgPath = require.resolve('@actual-app/api/package.json');
+      pkgPath = require.resolve("@actual-app/api/package.json");
     } catch {
-      pkgPath = join(dirname(require.resolve('@actual-app/api')), '..', 'package.json');
+      pkgPath = join(
+        dirname(require.resolve("@actual-app/api")),
+        "..",
+        "package.json",
+      );
     }
-    apiVersion = JSON.parse(readFileSync(pkgPath, 'utf8')).version;
+    apiVersion = JSON.parse(readFileSync(pkgPath, "utf8")).version;
   } catch {
     // Version is informational only.
   }
-  let budgetName = '';
+  let budgetName = "";
   try {
     const budgets = await api.getBudgets();
-    const match = budgets.find(b => b.id === syncID || b.groupId === syncID || b.cloudFileId === syncID);
-    budgetName = match?.name || '';
+    const match = budgets.find(
+      (b) =>
+        b.id === syncID || b.groupId === syncID || b.cloudFileId === syncID,
+    );
+    budgetName = match?.name || "";
   } catch {
     // Budget list is informational only.
   }
-  return { server_version: '', budget_name: budgetName, api_version: apiVersion };
+  return {
+    server_version: "",
+    budget_name: budgetName,
+    api_version: apiVersion,
+  };
 }
 
 async function shutdown() {
@@ -296,17 +376,20 @@ async function shutdown() {
 
 async function dispatch(request) {
   switch (request.cmd) {
-    case 'ping':
+    case "ping":
       return ping();
-    case 'snapshot':
+    case "snapshot":
       return snapshot(request.from, request.to);
-    case 'post':
+    case "post":
       return post(Array.isArray(request.items) ? request.items : []);
-    case 'shutdown':
+    case "shutdown":
       await shutdown();
       return { ok: true };
     default:
-      throw fail(`unknown command ${JSON.stringify(request.cmd)}`, 'unknown_command');
+      throw fail(
+        `unknown command ${JSON.stringify(request.cmd)}`,
+        "unknown_command",
+      );
   }
 }
 
@@ -321,7 +404,7 @@ const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
 // snapshot) must not lose responses or exit early.
 let queue = Promise.resolve();
 
-rl.on('line', line => {
+rl.on("line", (line) => {
   const text = line.trim();
   if (!text) return;
 
@@ -329,45 +412,49 @@ rl.on('line', line => {
   try {
     request = JSON.parse(text);
   } catch (error) {
-    writeLine({ id: null, ok: false, error: { message: `invalid JSON request: ${error.message}` } });
+    writeLine({
+      id: null,
+      ok: false,
+      error: { message: `invalid JSON request: ${error.message}` },
+    });
     return;
   }
 
   const id = request.id ?? null;
   queue = queue
     .then(() => dispatch(request))
-    .then(data => {
+    .then((data) => {
       writeLine({ id, ok: true, data });
-      if (request.cmd === 'shutdown') {
+      if (request.cmd === "shutdown") {
         rl.close();
         process.exit(0);
       }
     })
-    .catch(error => {
+    .catch((error) => {
       writeLine({
         id,
         ok: false,
         error: {
           message: error?.message || String(error),
-          code: error?.code || '',
+          code: error?.code || "",
         },
       });
     });
 });
 
-for (const signal of ['SIGINT', 'SIGTERM']) {
+for (const signal of ["SIGINT", "SIGTERM"]) {
   process.on(signal, async () => {
     await shutdown();
     process.exit(0);
   });
 }
 
-process.on('uncaughtException', error => {
+process.on("uncaughtException", (error) => {
   console.error(`fatal: ${error?.stack || error}`);
   process.exit(1);
 });
 
-process.on('unhandledRejection', error => {
+process.on("unhandledRejection", (error) => {
   console.error(`fatal: ${error?.stack || error}`);
   process.exit(1);
 });

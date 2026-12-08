@@ -1,0 +1,23 @@
+# Run actual-opentodo-sync as a long-lived container that syncs on an interval.
+#
+#   docker compose up -d --build
+#   docker compose logs -f
+#
+# SYNC_INTERVAL may also live in .env; it defaults to 15m here.
+services:
+  actual-opentodo-sync:
+    build: .
+    image: actual-opentodo-sync
+    env_file: .env
+    environment:
+      SYNC_INTERVAL: ${SYNC_INTERVAL:-15m}
+      ACTUAL_DATA_DIR: /var/lib/actual-opentodo-sync/actual
+    volumes:
+      # Keeps the downloaded budget between runs instead of downloading it
+      # again each time. Not required for correctness.
+      - actual-cache:/var/lib/actual-opentodo-sync/actual
+    restart: unless-stopped
+    stop_grace_period: 30s
+
+volumes:
+  actual-cache:
