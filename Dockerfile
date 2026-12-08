@@ -20,5 +20,6 @@ COPY helper/ /app/helper/
 # (which would need a C++ toolchain) are not required.
 RUN cd /app/helper && npm ci --omit=dev --ignore-scripts --no-audit --no-fund
 ENV ACTUAL_HELPER_PATH=/app/helper/actual-api.mjs
+ENV ACTUAL_DATA_DIR=/var/lib/actual-opentodo-sync/actual
 ENTRYPOINT ["actual-opentodo-sync"]
 CMD ["sync"]

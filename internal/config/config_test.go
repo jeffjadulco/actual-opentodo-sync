@@ -93,6 +93,7 @@ func TestLoadSyncInterval(t *testing.T) {
 	t.Setenv("OPENTODO_URL", "https://todo.example.com")
 	t.Setenv("OPENTODO_TOKEN", "token")
 	t.Setenv("SYNC_INTERVAL", "15m")
+	t.Setenv("ACTUAL_DATA_DIR", t.TempDir())
 
 	cfg, err := Load("", true)
 	if err != nil {
@@ -105,6 +106,34 @@ func TestLoadSyncInterval(t *testing.T) {
 	t.Setenv("SYNC_INTERVAL", "not-a-duration")
 	if _, err := Load("", true); err == nil || !strings.Contains(err.Error(), "SYNC_INTERVAL") {
 		t.Fatalf("Load with a bad interval = %v, want a SYNC_INTERVAL error", err)
+	}
+}
+
+func TestResolveDataDirFallsBackToWorkingDirectory(t *testing.T) {
+	work := t.TempDir()
+	blocked := filepath.Join(work, "blocked")
+	if err := os.WriteFile(blocked, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Make every standard cache location unusable: a file where a directory is
+	// expected makes MkdirAll fail on every platform.
+	t.Setenv("LocalAppData", blocked)
+	t.Setenv("XDG_CACHE_HOME", blocked)
+	t.Setenv("TMPDIR", blocked)
+	t.Setenv("TMP", blocked)
+	t.Setenv("TEMP", blocked)
+	t.Chdir(work)
+
+	dir, err := resolveDataDir("")
+	if err != nil {
+		t.Fatalf("resolveDataDir: %v", err)
+	}
+	want := filepath.Join(work, ".actual-cache")
+	if dir != want {
+		t.Fatalf("resolveDataDir = %q, want %q", dir, want)
+	}
+	if _, err := os.Stat(dir); err != nil {
+		t.Fatalf("fallback directory was not created: %v", err)
 	}
 }
 
@@ -121,8 +150,28 @@ func TestLoadRejectsBothActualCredentials(t *testing.T) {
 	t.Setenv("ACTUAL_PASSWORD", "password")
 	t.Setenv("OPENTODO_URL", "https://todo.example.com")
 	t.Setenv("OPENTODO_TOKEN", "token")
+	t.Setenv("ACTUAL_DATA_DIR", t.TempDir())
 
 	if _, err := Load("", true); err == nil || !strings.Contains(err.Error(), "only one of") {
 		t.Fatalf("Load should reject both credentials, got %v", err)
+	}
+}
+
+func TestLoadRejectsUnwritableDataDir(t *testing.T) {
+	t.Setenv("ACTUAL_SERVER_URL", "http://actual:5006")
+	t.Setenv("ACTUAL_SYNC_ID", "sync-id")
+	t.Setenv("ACTUAL_API_KEY", "key")
+	t.Setenv("OPENTODO_URL", "https://todo.example.com")
+	t.Setenv("OPENTODO_TOKEN", "token")
+
+	// A regular file cannot be used as the cache directory.
+	path := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(path, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ACTUAL_DATA_DIR", path)
+
+	if _, err := Load("", true); err == nil || !strings.Contains(err.Error(), "ACTUAL_DATA_DIR") {
+		t.Fatalf("Load with an unwritable ACTUAL_DATA_DIR = %v, want a clear error", err)
 	}
 }

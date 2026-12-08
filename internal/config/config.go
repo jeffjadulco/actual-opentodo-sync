@@ -88,9 +88,11 @@ func Load(envFile string, requireAll bool) (*Config, error) {
 	}
 	cfg.HelperTimeout = time.Duration(intVarDefault("ACTUAL_HELPER_TIMEOUT_SECONDS", 180)) * time.Second
 
-	if cfg.ActualDataDir == "" {
-		cfg.ActualDataDir = filepath.Join(os.TempDir(), "actual-opentodo-sync", "actual")
+	resolvedDataDir, err := resolveDataDir(cfg.ActualDataDir)
+	if err != nil {
+		return nil, err
 	}
+	cfg.ActualDataDir = resolvedDataDir
 	if cfg.HelperPath == "" {
 		cfg.HelperPath = defaultHelperPath()
 	}
@@ -208,4 +210,57 @@ func intVarDefault(name string, fallback int) int {
 		return fallback
 	}
 	return n
+}
+
+// resolveDataDir picks a writable directory for the Actual budget cache. An
+// explicit ACTUAL_DATA_DIR is validated immediately so a bad path fails with a
+// clear message instead of a Node EPERM deep inside the helper.
+func resolveDataDir(explicit string) (string, error) {
+	if explicit != "" {
+		if err := ensureWritableDir(explicit); err != nil {
+			return "", fmt.Errorf("ACTUAL_DATA_DIR %q is not writable: %w", explicit, err)
+		}
+		return explicit, nil
+	}
+
+	var candidates []string
+	if cacheDir, err := os.UserCacheDir(); err == nil {
+		candidates = append(candidates, filepath.Join(cacheDir, "actual-opentodo-sync", "actual"))
+	}
+	candidates = append(candidates, filepath.Join(os.TempDir(), "actual-opentodo-sync", "actual"))
+	if cwd, err := os.Getwd(); err == nil {
+		// Last resort for locked-down Windows accounts, containers without a
+		// writable home, and sandboxes that only allow the working directory.
+		candidates = append(candidates, filepath.Join(cwd, ".actual-cache"))
+	}
+
+	var problems []string
+	for _, dir := range candidates {
+		if err := ensureWritableDir(dir); err == nil {
+			return dir, nil
+		} else {
+			problems = append(problems, fmt.Sprintf("%s (%v)", dir, err))
+		}
+	}
+	return "", fmt.Errorf(
+		"no writable directory for the Actual budget cache; set ACTUAL_DATA_DIR to a writable path (tried %s)",
+		strings.Join(problems, ", "),
+	)
+}
+
+// ensureWritableDir creates dir and proves it accepts writes.
+func ensureWritableDir(dir string) error {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, ".write-test-*")
+	if err != nil {
+		return err
+	}
+	name := f.Name()
+	if err := f.Close(); err != nil {
+		_ = os.Remove(name)
+		return err
+	}
+	return os.Remove(name)
 }

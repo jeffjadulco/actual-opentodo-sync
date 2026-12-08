@@ -79,7 +79,15 @@ async function initOnce() {
 
     if (dataDir) {
       // The API expects its cache directory to exist.
-      mkdirSync(dataDir, { recursive: true });
+      try {
+        mkdirSync(dataDir, { recursive: true });
+      } catch (error) {
+        throw fail(
+          `Cannot create the Actual cache directory "${dataDir}": ${error.message}. ` +
+            'Set ACTUAL_DATA_DIR to a writable directory (for Docker, mount a volume there).',
+          'cache_dir',
+        );
+      }
     }
 
     const initConfig = { dataDir: dataDir || undefined, serverURL };

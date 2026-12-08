@@ -225,6 +225,9 @@ func runCheck(args []string) error {
 	if err != nil {
 		return err
 	}
+	if err := os.Setenv("ACTUAL_DATA_DIR", cfg.ActualDataDir); err != nil {
+		return fmt.Errorf("set ACTUAL_DATA_DIR: %w", err)
+	}
 	logger := newLogger(*verbose)
 	if cfg.EnvFile != "" {
 		fmt.Printf("env file:        %s\n", cfg.EnvFile)
@@ -233,6 +236,7 @@ func runCheck(args []string) error {
 	fmt.Printf("opentodo:        %s\n", cfg.OpenTodoURL)
 	fmt.Printf("payment label:   %q\n", cfg.PaymentLabel)
 	fmt.Printf("helper:          %s\n", cfg.HelperPath)
+	fmt.Printf("cache dir:       %s\n", cfg.ActualDataDir)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

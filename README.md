@@ -125,7 +125,7 @@ never overrides real environment variables.
 | `ACTUAL_API_KEY`                | one of   |                                 | budget-scoped API key                |
 | `ACTUAL_PASSWORD`               | one of   |                                 | server password                      |
 | `ACTUAL_BUDGET_PASSWORD`        | no       |                                 | end-to-end encryption password       |
-| `ACTUAL_DATA_DIR`               | no       | temp dir                        | local budget cache                   |
+| `ACTUAL_DATA_DIR`               | no       | user cache dir, else temp, else `./.actual-cache` | local budget cache |
 | `OPENTODO_URL`                  | yes      |                                 | OpenTodo base URL                    |
 | `OPENTODO_TOKEN`                | yes      |                                 | API token (full scope for writes)    |
 | `OPENTODO_PROJECT_ID`           | no       |                                 | project for newly created tasks      |
