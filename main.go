@@ -24,7 +24,8 @@ import (
 	"github.com/jeffjadulco/actual-opentodo-sync/internal/syncer"
 )
 
-const version = "1.0.0"
+// version is injected at build time with -ldflags "-X main.version=...".
+var version = "dev"
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
